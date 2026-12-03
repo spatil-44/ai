@@ -15,25 +15,27 @@ from telegram.ext import (
 )
 from openai import AsyncOpenAI
 
+# ---------------- CONFIGURATION ----------------
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("voltnest_bot")
 
 
-def get_required_env(name: str) -> str:
+def required_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing environment variable: {name}")
     return value
 
 
-BOT_TOKEN = get_required_env("TELEGRAM_BOT_TOKEN")
-OPENAI_KEY = get_required_env("OPENAI_API_KEY")
-MODEL = get_required_env("OPENAI_MODEL")
-BASE_URL = get_required_env("WEBHOOK_BASE_URL").rstrip("/")
-WEBHOOK_SECRET = get_required_env("WEBHOOK_SECRET")
+BOT_TOKEN = required_env("TELEGRAM_BOT_TOKEN")
+OPENAI_KEY = required_env("OPENAI_API_KEY")
+MODEL = required_env("OPENAI_MODEL")
+BASE_URL = required_env("WEBHOOK_BASE_URL").rstrip("/")
+WEBHOOK_SECRET = required_env("WEBHOOK_SECRET")
 
 if not BASE_URL.startswith("https://"):
-    raise RuntimeError("WEBHOOK_BASE_URL must use HTTPS")
+    raise RuntimeError("Webhook URL must use HTTPS")
 
 ALLOWED_IDS = {
     item.strip()
@@ -41,18 +43,22 @@ ALLOWED_IDS = {
     if item.strip()
 }
 
-if not ALLOWED_IDS:
-    raise RuntimeError("Configure ALLOWED_CHAT_IDS before starting")
-
-
 telegram_app = Application.builder().token(BOT_TOKEN).build()
 ai = AsyncOpenAI(api_key=OPENAI_KEY, timeout=30.0)
 
 
+# ---------------- ACCESS CONTROL ----------------
+
 def is_allowed(update: Update) -> bool:
     chat = update.effective_chat
-    return bool(chat and str(chat.id) in ALLOWED_IDS)
+    return bool(
+        chat
+        and ALLOWED_IDS
+        and str(chat.id) in ALLOWED_IDS
+    )
 
+
+# ---------------- MESSAGE HANDLING ----------------
 
 async def send_long_message(message, text: str):
     text = text or "I couldn't generate an answer."
@@ -67,11 +73,13 @@ async def ask_ai(update: Update, question: str):
 
     message = update.effective_message
 
-    if not message or not question.strip():
-        if message:
-            await message.reply_text(
-                "Please provide a question after /ask."
-            )
+    if not message:
+        return
+
+    if not question.strip():
+        await message.reply_text(
+            "Please write a question after /ask."
+        )
         return
 
     status = await message.reply_text("Thinking...")
@@ -84,13 +92,18 @@ async def ask_ai(update: Update, question: str):
 
         await send_long_message(
             message,
-            result.output_text.strip()
+            result.output_text.strip(),
         )
 
     except Exception as exc:
-        logger.error("AI request failed: %s", type(exc).__name__)
+        logger.error(
+            "AI request failed: %s",
+            type(exc).__name__,
+        )
+
         await message.reply_text(
-            "Sorry, I couldn't process that request. Please try again."
+            "Sorry, I couldn't process that request. "
+            "Please try again."
         )
 
     finally:
@@ -100,20 +113,41 @@ async def ask_ai(update: Update, question: str):
             pass
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ---------------- BOT COMMANDS ----------------
+
+async def chatid_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    chat = update.effective_chat
+    message = update.effective_message
+
+    if chat and message:
+        await message.reply_text(
+            f"This chat ID is: {chat.id}\n\n"
+            "Send this ID to the administrator "
+            "to configure approved access."
+        )
+
+
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
     if not is_allowed(update):
         return
 
     await update.effective_message.reply_text(
-        "Hello! I'm an unofficial AI assistant built for the VoltNest team.\n\n"
-        "Use /ask followed by your question to get started.\n"
-        "Use /help to see my commands."
+        "Hello! I'm an unofficial AI assistant "
+        "built for the VoltNest team.\n\n"
+        "Use /ask followed by your question.\n"
+        "Use /help to see available commands."
     )
 
 
 async def help_command(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
     if not is_allowed(update):
         return
@@ -122,31 +156,34 @@ async def help_command(
         "VoltNest AI Assistant\n\n"
         "/start - Start the bot\n"
         "/help - Show commands\n"
+        "/chatid - Show this chat ID\n"
         "/ask your question - Ask AI\n\n"
-        "In private chat, you can also send a normal text question."
+        "In private chat, you can also send "
+        "a normal text question."
     )
 
 
 async def ask_command(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
     question = " ".join(context.args).strip()
-
     await ask_ai(update, question)
 
 
 async def private_message(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
-    if update.effective_message and update.effective_message.text:
-        await ask_ai(update, update.effective_message.text)
+    message = update.effective_message
+
+    if message and message.text:
+        await ask_ai(update, message.text)
 
 
 async def group_reply(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
     message = update.effective_message
 
@@ -155,29 +192,52 @@ async def group_reply(
 
     replied = message.reply_to_message
 
-    if replied and replied.from_user:
-        if replied.from_user.id == context.bot.id:
-            await ask_ai(update, message.text)
+    if (
+        replied
+        and replied.from_user
+        and replied.from_user.id == context.bot.id
+    ):
+        await ask_ai(update, message.text)
 
 
-telegram_app.add_handler(CommandHandler("start", start))
-telegram_app.add_handler(CommandHandler("help", help_command))
-telegram_app.add_handler(CommandHandler("ask", ask_command))
+# ---------------- REGISTER HANDLERS ----------------
+
+telegram_app.add_handler(
+    CommandHandler("chatid", chatid_command)
+)
+
+telegram_app.add_handler(
+    CommandHandler("start", start)
+)
+
+telegram_app.add_handler(
+    CommandHandler("help", help_command)
+)
+
+telegram_app.add_handler(
+    CommandHandler("ask", ask_command)
+)
 
 telegram_app.add_handler(
     MessageHandler(
-        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        filters.TEXT
+        & ~filters.COMMAND
+        & filters.ChatType.PRIVATE,
         private_message,
     )
 )
 
 telegram_app.add_handler(
     MessageHandler(
-        filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS,
+        filters.TEXT
+        & ~filters.COMMAND
+        & filters.ChatType.GROUPS,
         group_reply,
     )
 )
 
+
+# ---------------- WEBHOOK LIFECYCLE ----------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -190,16 +250,20 @@ async def lifespan(app: FastAPI):
         allowed_updates=["message"],
     )
 
-    logger.info("VoltNest Telegram bot started")
+    logger.info("VoltNest bot started")
 
     try:
         yield
     finally:
-        await telegram_app.bot.delete_webhook()
-        await telegram_app.stop()
-        await telegram_app.shutdown()
-        await ai.close()
+        try:
+            await telegram_app.bot.delete_webhook()
+        finally:
+            await telegram_app.stop()
+            await telegram_app.shutdown()
+            await ai.close()
 
+
+# ---------------- FASTAPI APPLICATION ----------------
 
 app = FastAPI(
     title="VoltNest Telegram AI",
@@ -217,20 +281,37 @@ async def health():
 
 @app.post("/telegram")
 async def telegram_webhook(request: Request):
+
     supplied = request.headers.get(
-        "X-Telegram-Bot-Api-Secret-Token", ""
+        "X-Telegram-Bot-Api-Secret-Token",
+        "",
     )
 
-    if not secrets.compare_digest(supplied, WEBHOOK_SECRET):
-        raise HTTPException(status_code=403, detail="Forbidden")
+    if not secrets.compare_digest(
+        supplied,
+        WEBHOOK_SECRET,
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden",
+        )
 
     try:
         data = await request.json()
-        update = Update.de_json(data, telegram_app.bot)
+
+        update = Update.de_json(
+            data,
+            telegram_app.bot,
+        )
+
         await telegram_app.process_update(update)
 
     except Exception as exc:
-        logger.error("Webhook processing failed: %s", type(exc).__name__)
+        logger.error(
+            "Webhook processing failed: %s",
+            type(exc).__name__,
+        )
+
         raise HTTPException(
             status_code=400,
             detail="Invalid update",
