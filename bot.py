@@ -2,6 +2,7 @@
 import os
 import logging
 import secrets
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, HTTPException
 from telegram import Update
@@ -15,45 +16,62 @@ from telegram.ext import (
 from openai import AsyncOpenAI
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("voltnest-bot")
+logger = logging.getLogger("voltnest_bot")
 
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OPENAI_KEY = os.environ["OPENAI_API_KEY"]
-MODEL = os.environ["OPENAI_MODEL"]
-BASE_URL = os.environ["WEBHOOK_BASE_URL"].rstrip("/")
-WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+
+def get_required_env(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing environment variable: {name}")
+    return value
+
+
+BOT_TOKEN = get_required_env("TELEGRAM_BOT_TOKEN")
+OPENAI_KEY = get_required_env("OPENAI_API_KEY")
+MODEL = get_required_env("OPENAI_MODEL")
+BASE_URL = get_required_env("WEBHOOK_BASE_URL").rstrip("/")
+WEBHOOK_SECRET = get_required_env("WEBHOOK_SECRET")
+
+if not BASE_URL.startswith("https://"):
+    raise RuntimeError("WEBHOOK_BASE_URL must use HTTPS")
+
 ALLOWED_IDS = {
-    x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
-    if x.strip()
+    item.strip()
+    for item in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
+    if item.strip()
 }
 
-if not secrets.compare_digest(WEBHOOK_SECRET, WEBHOOK_SECRET):
-    raise RuntimeError("Invalid webhook configuration")
+if not ALLOWED_IDS:
+    raise RuntimeError("Configure ALLOWED_CHAT_IDS before starting")
+
 
 telegram_app = Application.builder().token(BOT_TOKEN).build()
 ai = AsyncOpenAI(api_key=OPENAI_KEY, timeout=30.0)
-app = FastAPI()
 
 
-def allowed(update: Update) -> bool:
+def is_allowed(update: Update) -> bool:
     chat = update.effective_chat
-    return bool(chat and (not ALLOWED_IDS or str(chat.id) in ALLOWED_IDS))
+    return bool(chat and str(chat.id) in ALLOWED_IDS)
 
 
-async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not allowed(update):
+async def send_long_message(message, text: str):
+    text = text or "I couldn't generate an answer."
+
+    for start in range(0, len(text), 4000):
+        await message.reply_text(text[start:start + 4000])
+
+
+async def ask_ai(update: Update, question: str):
+    if not is_allowed(update):
         return
 
     message = update.effective_message
-    if not message or not message.text:
-        return
 
-    question = message.text.strip()
-    if question.startswith("/ask"):
-        question = question[4:].strip()
-
-    if not question:
-        await message.reply_text("Please write a question after /ask.")
+    if not message or not question.strip():
+        if message:
+            await message.reply_text(
+                "Please provide a question after /ask."
+            )
         return
 
     status = await message.reply_text("Thinking...")
@@ -61,14 +79,20 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         result = await ai.responses.create(
             model=MODEL,
-            input=question,
+            input=question.strip(),
         )
-        response = result.output_text.strip() or "I couldn't generate an answer."
-        for start in range(0, len(response), 4000):
-            await message.reply_text(response[start:start + 4000])
-    except Exception:
-        logger.exception("AI request failed")
-        await message.reply_text("Sorry, I couldn't process that. Please try again.")
+
+        await send_long_message(
+            message,
+            result.output_text.strip()
+        )
+
+    except Exception as exc:
+        logger.error("AI request failed: %s", type(exc).__name__)
+        await message.reply_text(
+            "Sorry, I couldn't process that request. Please try again."
+        )
+
     finally:
         try:
             await status.delete()
@@ -77,64 +101,139 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if allowed(update):
-        await update.effective_message.reply_text(
-            "Hello! I'm an unofficial AI assistant built for the VoltNest team. "
-            "Send /ask followed by your question."
-        )
+    if not is_allowed(update):
+        return
+
+    await update.effective_message.reply_text(
+        "Hello! I'm an unofficial AI assistant built for the VoltNest team.\n\n"
+        "Use /ask followed by your question to get started.\n"
+        "Use /help to see my commands."
+    )
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if allowed(update):
-        await update.effective_message.reply_text(
-            "Commands:\n/start - Start the bot\n/help - Show help\n"
-            "/ask your question - Ask the AI"
-        )
+async def help_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_allowed(update):
+        return
+
+    await update.effective_message.reply_text(
+        "VoltNest AI Assistant\n\n"
+        "/start - Start the bot\n"
+        "/help - Show commands\n"
+        "/ask your question - Ask AI\n\n"
+        "In private chat, you can also send a normal text question."
+    )
 
 
-async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await answer(update, context)
+async def ask_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    question = " ".join(context.args).strip()
+
+    await ask_ai(update, question)
+
+
+async def private_message(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if update.effective_message and update.effective_message.text:
+        await ask_ai(update, update.effective_message.text)
+
+
+async def group_reply(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    message = update.effective_message
+
+    if not message or not message.text:
+        return
+
+    replied = message.reply_to_message
+
+    if replied and replied.from_user:
+        if replied.from_user.id == context.bot.id:
+            await ask_ai(update, message.text)
 
 
 telegram_app.add_handler(CommandHandler("start", start))
 telegram_app.add_handler(CommandHandler("help", help_command))
-telegram_app.add_handler(CommandHandler("ask", answer))
+telegram_app.add_handler(CommandHandler("ask", ask_command))
+
 telegram_app.add_handler(
-    MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
-                   private_text)
+    MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+        private_message,
+    )
+)
+
+telegram_app.add_handler(
+    MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.GROUPS,
+        group_reply,
+    )
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await telegram_app.initialize()
+    await telegram_app.start()
+
+    await telegram_app.bot.set_webhook(
+        url=f"{BASE_URL}/telegram",
+        secret_token=WEBHOOK_SECRET,
+        allowed_updates=["message"],
+    )
+
+    logger.info("VoltNest Telegram bot started")
+
+    try:
+        yield
+    finally:
+        await telegram_app.bot.delete_webhook()
+        await telegram_app.stop()
+        await telegram_app.shutdown()
+        await ai.close()
+
+
+app = FastAPI(
+    title="VoltNest Telegram AI",
+    lifespan=lifespan,
 )
 
 
 @app.get("/")
 async def health():
-    return {"status": "ok", "service": "VoltNest Telegram AI bot"}
-
-
-@app.on_event("startup")
-async def startup():
-    await telegram_app.initialize()
-    await telegram_app.start()
-    await telegram_app.bot.set_webhook(
-        url=f"{BASE_URL}/telegram",
-        secret_token=WEBHOOK_SECRET,
-    )
-
-
-@app.on_event("shutdown")
-async def shutdown():
-    await telegram_app.bot.delete_webhook()
-    await telegram_app.stop()
-    await telegram_app.shutdown()
-    await ai.close()
+    return {
+        "status": "ok",
+        "service": "VoltNest Telegram AI",
+    }
 
 
 @app.post("/telegram")
 async def telegram_webhook(request: Request):
-    supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    supplied = request.headers.get(
+        "X-Telegram-Bot-Api-Secret-Token", ""
+    )
+
     if not secrets.compare_digest(supplied, WEBHOOK_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
 
-    data = await request.json()
-    update = Update.de_json(data, telegram_app.bot)
-    await telegram_app.process_update(update)
+    try:
+        data = await request.json()
+        update = Update.de_json(data, telegram_app.bot)
+        await telegram_app.process_update(update)
+
+    except Exception as exc:
+        logger.error("Webhook processing failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid update",
+        )
+
     return {"ok": True}
